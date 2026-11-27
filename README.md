@@ -57,6 +57,17 @@ On Lovable, set the build variable `VITE_BRIDGE_API_URL` to `https://your-bridge
 
 The bridge keeps the latest snapshot and recent state changes in memory; run one bridge instance for a dashboard/terminal pair. MT5 sends a status-only snapshot every five seconds. The browser polls the authenticated status endpoint every five seconds and clearly marks telemetry stale after the configured threshold. No MT5 login, broker password, or order command is sent to or accepted by the bridge.
 
+### Recommended Render setup
+
+The repository includes `render.yaml` for a free Render web service. Publish the Lovable app first so you have its exact HTTPS origin, then:
+
+1. In Render, create a **Blueprint** from this GitHub repository and approve the `profit-pilot-mt5-bridge` service.
+2. Set the prompted `DASHBOARD_PASSWORD` and `ALLOWED_ORIGIN` values. Use your Lovable origin (or comma-separated preview and published origins). Render generates `MT5_INGEST_TOKEN` and `SESSION_SECRET` privately.
+3. After the service is healthy, use its `https://…onrender.com` address in `VITE_BRIDGE_API_URL` (`…/api`) and `InpBridgeURL` (`…/api/mt5/status`). Read the generated ingest token from Render’s private environment settings and enter it only in the EA input.
+4. Add the HTTPS bridge origin to MetaTrader’s WebRequest allowlist, rebuild/redeploy the Lovable frontend, then sign in with `DASHBOARD_PASSWORD`.
+
+The blueprint uses Render’s free plan and in-memory telemetry; it may be restarted and will lose its last snapshot until the EA posts again. For higher availability, choose an always-on plan in Render (this can incur charges) and consider durable storage if event history must survive restarts. No paid resources are created by this repository change.
+
 Run the frontend production build with:
 
 ```bash
