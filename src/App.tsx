@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useState } from "react";
 
 type EventItem = {
   time: string;
@@ -14,14 +14,17 @@ type EAStatus = {
   state: string;
   position: string;
   reversal: string;
-  equity: number;
-  dailyPL: number;
-  spread: number;
-  protectionPoints: number;
+  currency: string | null;
+  equity: number | null;
+  dailyPL: number | null;
+  spread: number | null;
+  protectionPoints: number | null;
   updatedAt: string | null;
+  receivedAt?: string;
+  tradingAllowed?: boolean;
   parameters: {
     riskMode: string;
-    fixedLot: number;
+    fixedLot: number | null;
     buyEnabled: boolean;
     sellEnabled: boolean;
     reversalEnabled: boolean;
@@ -31,67 +34,145 @@ type EAStatus = {
   events: EventItem[];
 };
 
-const fallback: EAStatus = {
+const apiBase = (import.meta.env.VITE_BRIDGE_API_URL || "/api").replace(/\/$/, "");
+const emptyStatus: EAStatus = {
   connected: false,
-  preview: true,
-  symbol: "EURUSD",
-  timeframe: "M1",
-  state: "ANALYZING",
+  preview: false,
+  symbol: "—",
+  timeframe: "—",
+  state: "WAITING_FOR_MT5",
   position: "NONE",
   reversal: "NONE",
-  equity: 10000,
-  dailyPL: 0,
-  spread: 12,
-  protectionPoints: 25,
+  currency: null,
+  equity: null,
+  dailyPL: null,
+  spread: null,
+  protectionPoints: null,
   updatedAt: null,
   parameters: {
-    riskMode: "Fixed",
-    fixedLot: 0.01,
-    buyEnabled: true,
-    sellEnabled: true,
-    reversalEnabled: true,
-    breakEven: true,
+    riskMode: "—",
+    fixedLot: null,
+    buyEnabled: false,
+    sellEnabled: false,
+    reversalEnabled: false,
+    breakEven: false,
     takeProfit: false,
   },
-  events: [{ time: "Preview", label: "Waiting for MT5 status", tone: "neutral" }],
+  events: [{ time: "—", label: "Waiting for MT5 telemetry", tone: "neutral" }],
 };
 
-function formatMoney(value: number) {
+function formatMoney(value: number | null, currency: string | null) {
+  if (value === null || !Number.isFinite(value) || !currency) return "—";
   return new Intl.NumberFormat("en-US", {
     style: "currency",
-    currency: "USD",
+    currency,
     maximumFractionDigits: 2,
   }).format(value);
 }
 
 function App() {
-  const [status, setStatus] = useState<EAStatus>(fallback);
+  const [status, setStatus] = useState<EAStatus>(emptyStatus);
+  const [authenticated, setAuthenticated] = useState(false);
+  const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [lastChecked, setLastChecked] = useState<Date | null>(null);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
 
-  async function loadStatus() {
-    setLoading(true);
+  const loadStatus = useCallback(async (token = sessionToken) => {
+    if (!token) return;
     try {
-      const response = await fetch(`/ea-status.json?t=${Date.now()}`, { cache: "no-store" });
-      if (response.ok) {
-        const payload = (await response.json()) as EAStatus;
-        setStatus(payload);
+      const response = await fetch(`${apiBase}/status`, {
+        cache: "no-store",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.status === 401) {
+        setAuthenticated(false);
+        setSessionToken(null);
+        return;
       }
-    } catch {
-      setStatus(fallback);
+      if (!response.ok) throw new Error(`Bridge request failed (${response.status}).`);
+      const payload = (await response.json()) as EAStatus;
+      setStatus(payload);
+      setError("");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Bridge connection failed.");
+      setStatus((current) => ({ ...current, connected: false }));
+    } finally {
+      setLastChecked(new Date());
+    }
+  }, [sessionToken]);
+
+  useEffect(() => {
+    if (!sessionToken) return;
+    const interval = window.setInterval(() => void loadStatus(), 5000);
+    return () => window.clearInterval(interval);
+  }, [sessionToken, loadStatus]);
+
+  async function signIn(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoading(true);
+    setError("");
+    const form = new FormData(event.currentTarget);
+    try {
+      const response = await fetch(`${apiBase}/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: form.get("password") }),
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({}));
+        throw new Error(result.error || `Login failed (${response.status}).`);
+      }
+      const result = await response.json();
+      if (typeof result.token !== "string") throw new Error("Bridge did not return a session.");
+      setSessionToken(result.token);
+      setAuthenticated(true);
+      await loadStatus(result.token);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Login failed.");
     } finally {
       setLoading(false);
-      setLastChecked(new Date());
     }
   }
 
-  useEffect(() => {
-    void loadStatus();
-    const interval = window.setInterval(() => void loadStatus(), 5000);
-    return () => window.clearInterval(interval);
-  }, []);
+  async function signOut() {
+    if (sessionToken) {
+      await fetch(`${apiBase}/logout`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${sessionToken}` },
+      }).catch(() => undefined);
+    }
+    setSessionToken(null);
+    setAuthenticated(false);
+    setStatus(emptyStatus);
+  }
 
-  const plPositive = status.dailyPL >= 0;
+  if (!authenticated) {
+    return (
+      <main className="auth-shell">
+        <form className="auth-card" onSubmit={signIn}>
+          <div className="brand-mark">P</div>
+          <p className="eyebrow">Private trading telemetry</p>
+          <h1>Profit Pilot <span>V16</span></h1>
+          <p className="auth-copy">Sign in to view the MT5 account status sent to your private bridge.</p>
+          <label htmlFor="password">Dashboard password</label>
+          <input id="password" name="password" type="password" autoComplete="current-password" required />
+          {error && <p className="form-error" role="alert">{error}</p>}
+          <button className="sign-in" disabled={loading}>
+            {loading ? "Signing in…" : "Sign in securely"}
+          </button>
+          <small className="privacy-note">Read-only telemetry · no trading controls · session is memory-only</small>
+        </form>
+      </main>
+    );
+  }
+
+  const plPositive = (status.dailyPL ?? 0) >= 0;
+  const connectionText = status.connected
+    ? "MT5 connected"
+    : status.receivedAt
+      ? "Telemetry stale"
+      : "Waiting for MT5";
 
   return (
     <main className="shell">
@@ -108,19 +189,19 @@ function App() {
             <span className="gear-icon" />
           </button>
         </nav>
-        <button className="avatar" title="Account">WP</button>
+        <button className="avatar" title="Sign out" onClick={() => void signOut()}>OUT</button>
       </aside>
 
       <section className="workspace">
         <header className="topbar">
           <div>
-            <p className="eyebrow">Automated trading desk</p>
+            <p className="eyebrow">Automated trading desk · read only</p>
             <h1>Profit Pilot <span>V16</span></h1>
           </div>
           <div className="header-actions">
             <div className={`connection ${status.connected ? "online" : ""}`}>
               <span className="status-dot" />
-              {status.connected ? "MT5 connected" : status.preview ? "Preview mode" : "Disconnected"}
+              {connectionText}
             </div>
             <button className="refresh" onClick={() => void loadStatus()} disabled={loading}>
               <span className={loading ? "refresh-icon spinning" : "refresh-icon"} />
@@ -129,12 +210,14 @@ function App() {
           </div>
         </header>
 
-        {status.preview && (
+        {!status.connected && (
           <div className="notice">
-            <span className="notice-icon">i</span>
+            <span className="notice-icon">!</span>
             <div>
-              <strong>Dashboard preview</strong>
-              <p>MT5 is not publishing live status yet. Values refresh automatically every 5 seconds.</p>
+              <strong>{status.receivedAt ? "MT5 telemetry is stale" : "Waiting for MT5 telemetry"}</strong>
+            <p>{error || (status.receivedAt
+              ? `Showing the last snapshot from ${new Date(status.receivedAt).toLocaleTimeString()}; no current MT5 updates are arriving.`
+              : "Start the EA with its bridge URL and token configured. No account values are shown until telemetry arrives.")}</p>
             </div>
           </div>
         )}
@@ -145,9 +228,9 @@ function App() {
               <span>Account equity</span>
               <span className="metric-icon">◎</span>
             </div>
-            <strong>{formatMoney(status.equity)}</strong>
+            <strong>{formatMoney(status.equity, status.currency)}</strong>
             <div className={`metric-change ${plPositive ? "positive" : "negative"}`}>
-              <span>{plPositive ? "+" : ""}{formatMoney(status.dailyPL)}</span>
+              <span>{status.dailyPL === null ? "—" : `${plPositive ? "+" : ""}${formatMoney(status.dailyPL, status.currency)}`}</span>
               <small>today</small>
             </div>
           </article>
@@ -155,7 +238,7 @@ function App() {
           <article className="metric-card">
             <div className="metric-heading">
               <span>Market state</span>
-              <span className="pulse-dot" />
+              <span className={`pulse-dot ${status.connected ? "" : "muted"}`} />
             </div>
             <strong className="state-value">{status.state.replaceAll("_", " ")}</strong>
             <small>{status.symbol} · {status.timeframe}</small>
@@ -175,8 +258,8 @@ function App() {
               <span>Protection</span>
               <span className="shield">✓</span>
             </div>
-            <strong>{status.protectionPoints} <em>pts</em></strong>
-            <small>{status.spread} point spread</small>
+            <strong>{status.protectionPoints ?? "—"} <em>pts</em></strong>
+            <small>{status.spread === null ? "—" : `${status.spread} point spread`}</small>
           </article>
         </div>
 
@@ -185,23 +268,17 @@ function App() {
             <div className="panel-header">
               <div>
                 <p className="section-kicker">Execution overview</p>
-                <h2>{status.symbol} momentum</h2>
+                <h2>{status.symbol === "—" ? "Market telemetry" : `${status.symbol} momentum`}</h2>
               </div>
               <span className="timeframe">{status.timeframe}</span>
             </div>
-            <div className="chart-preview" aria-label="Momentum chart preview">
+            <div className="chart-preview">
               <div className="chart-grid" />
-              <svg viewBox="0 0 760 260" preserveAspectRatio="none" role="img">
-                <defs>
-                  <linearGradient id="area" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stopColor="#25d9a2" stopOpacity=".28" />
-                    <stop offset="100%" stopColor="#25d9a2" stopOpacity="0" />
-                  </linearGradient>
-                </defs>
-                <path className="chart-area" d="M0 220 C70 210 90 175 145 188 C210 202 220 150 270 164 C330 181 350 120 405 136 C460 153 485 88 535 104 C590 120 625 70 680 82 C720 90 740 55 760 48 L760 260 L0 260 Z" />
-                <path className="chart-line" d="M0 220 C70 210 90 175 145 188 C210 202 220 150 270 164 C330 181 350 120 405 136 C460 153 485 88 535 104 C590 120 625 70 680 82 C720 90 740 55 760 48" />
-              </svg>
-              <div className="chart-label">Waiting for indicator values</div>
+              <div className="chart-empty">
+                <span className="chart-empty-icon">⌁</span>
+                <strong>Price chart not included in the telemetry feed</strong>
+                <small>Live account metrics are read from MT5. No sample price series is displayed.</small>
+              </div>
             </div>
           </section>
 
@@ -238,18 +315,19 @@ function App() {
           </div>
           <div className="parameter-grid">
             <Parameter label="Lot mode" value={status.parameters.riskMode} />
-            <Parameter label="Fixed lot" value={String(status.parameters.fixedLot)} />
+            <Parameter label="Fixed lot" value={status.parameters.fixedLot === null ? "—" : String(status.parameters.fixedLot)} />
             <Parameter label="Buy" value={status.parameters.buyEnabled ? "Enabled" : "Disabled"} />
             <Parameter label="Sell" value={status.parameters.sellEnabled ? "Enabled" : "Disabled"} />
             <Parameter label="Reversal" value={status.parameters.reversalEnabled ? "Enabled" : "Disabled"} />
             <Parameter label="Break-even" value={status.parameters.breakEven ? "Enabled" : "Disabled"} />
             <Parameter label="Fixed take-profit" value={status.parameters.takeProfit ? "Enabled" : "Disabled"} />
+            <Parameter label="Trading filters" value={status.tradingAllowed ? "Passed" : "Blocked"} />
           </div>
         </section>
 
         <footer>
-          <span>Updated {lastChecked ? lastChecked.toLocaleTimeString() : "—"}</span>
-          <span>Source: Waimeri018/forex-robot</span>
+          <span>Last check {lastChecked ? lastChecked.toLocaleTimeString() : "—"}</span>
+          <span>{status.updatedAt ? `Last MT5 update ${new Date(status.updatedAt).toLocaleTimeString()}` : "No MT5 update received"}</span>
         </footer>
       </section>
     </main>

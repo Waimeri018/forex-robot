@@ -5,7 +5,7 @@
 //+------------------------------------------------------------------+
 #property copyright "Copyright 2026, Profit Pilot EA"
 #property link      "https://www.mql5.com"
-#property version   "16.10"
+#property version   "16.20"
 #property strict
 #property description "PROFIT PILOT V16 - Momentum scalping EA"
 #property description "Uses server-side protection and account-mode-safe reversals."
@@ -80,6 +80,9 @@ input string                    InpSessionEnd           = "20:00";
 input bool                      InpEnableBuy            = true;
 input bool                      InpEnableSell           = true;
 input bool                      InpEnableReversalSystem = true;
+input string                    InpBridgeURL            = "";                  // HTTPS bridge endpoint, blank disables telemetry
+input string                    InpBridgeToken          = "";                  // Shared secret; configure privately in MT5
+input int                       InpBridgePublishSeconds = 5;                   // Telemetry interval (seconds)
 
 CTrade        m_trade;
 CPositionInfo m_position;
@@ -102,6 +105,8 @@ double          m_peakEquity          = 0.0;
 int             m_pendingReverse      = 0;
 datetime        m_pendingReverseTime  = 0;
 datetime        m_nextReverseAttempt  = 0;
+datetime        m_lastBridgeLogTime   = 0;
+int             m_lastBridgeErrorCode = 0;
 string          m_storagePrefix;
 string          m_reversalPrefix;
 
@@ -155,6 +160,16 @@ int OnInit()
    InitializeRiskTracking();
    RestorePendingReversal();
    ReconstructEAState();
+   if(StringLen(InpBridgeURL) > 0)
+     {
+      if(!EventSetTimer(InpBridgePublishSeconds))
+        {
+         Print("[ERROR] Failed to start the MT5 telemetry timer. Error: ", GetLastError());
+         ReleaseIndicators();
+         return INIT_FAILED;
+        }
+      Print("[BRIDGE] Telemetry publishing enabled. Add the bridge origin to MT5 WebRequest allowlist.");
+     }
    Print("[INIT] ", InpEAName, " initialized on ", _Symbol, " ",
          EnumToString(m_tradingTF), ". State: ", EnumToString(m_currentState));
    return INIT_SUCCEEDED;
@@ -162,9 +177,23 @@ int OnInit()
 
 void OnDeinit(const int reason)
   {
+   EventKillTimer();
    ReleaseIndicators();
    ObjectsDeleteAll(0, "PPV16_");
    Comment("");
+  }
+
+void OnTimer()
+  {
+   if(StringLen(InpBridgeURL) > 0)
+     {
+      if(m_symbol.RefreshRates())
+        {
+         UpdateRiskTracking();
+         ReconstructEAState();
+         PublishBridgeStatus();
+        }
+     }
   }
 
 void OnTick()
@@ -270,6 +299,7 @@ bool ValidateInputs()
      }
    if(InpMaxLotSize <= 0 || InpMaxSpreadPoints < 0 ||
       InpCooldownSeconds < 0 || InpTakeProfitPoints <= 0 ||
+      InpBridgePublishSeconds < 2 || InpBridgePublishSeconds > 60 ||
       InpBreakEvenTrigger < 0 || InpProfitLockDistance < 0 ||
       InpMinATRPoints < 0 || InpMaxDailyLossAccount < 0 ||
       InpMaxEquityDrawdownPct < 0 || InpMaxEquityDrawdownPct > 100 ||
@@ -279,11 +309,43 @@ bool ValidateInputs()
       Print("[ERROR] One or more risk, trade, or filter inputs are invalid.");
       return false;
      }
+   if(StringLen(InpBridgeURL) > 0 &&
+      !IsValidBridgeToken())
+     {
+      Print("[ERROR] Bridge token must be 32-128 URL-safe characters when telemetry is enabled.");
+      return false;
+     }
+   if(StringLen(InpBridgeURL) > 0 &&
+      StringFind(InpBridgeURL, "https://") != 0 &&
+      StringFind(InpBridgeURL, "http://127.0.0.1:8787") != 0 &&
+      StringFind(InpBridgeURL, "http://localhost:8787") != 0)
+     {
+      Print("[ERROR] Use an HTTPS bridge URL. HTTP is allowed only for local development.");
+      return false;
+     }
    if(InpUseSessionFilter &&
       (!IsValidTimeString(InpSessionStart) || !IsValidTimeString(InpSessionEnd)))
      {
       Print("[ERROR] Session times must use HH:MM format.");
       return false;
+     }
+   return true;
+  }
+
+bool IsValidBridgeToken()
+  {
+   int length = StringLen(InpBridgeToken);
+   if(length < 32 || length > 128)
+      return false;
+   for(int i = 0; i < length; i++)
+     {
+      ushort character = StringGetCharacter(InpBridgeToken, i);
+      bool valid = (character >= 48 && character <= 57) ||
+                   (character >= 65 && character <= 90) ||
+                   (character >= 97 && character <= 122) ||
+                   character == 45 || character == 95;
+      if(!valid)
+         return false;
      }
    return true;
   }
@@ -830,6 +892,128 @@ void UpdateDashboard()
       "Daily P/L   : " + DoubleToString(m_account.Equity() - m_startingDailyEquity, 2) + "\n" +
       "================================";
    Comment(dashboard);
+  }
+
+string BridgeTimeframeLabel()
+  {
+   switch(m_tradingTF)
+     {
+      case PERIOD_M1:  return "M1";
+      case PERIOD_M5:  return "M5";
+      case PERIOD_M15: return "M15";
+      case PERIOD_M30: return "M30";
+      case PERIOD_H1:  return "H1";
+      case PERIOD_H4:  return "H4";
+      case PERIOD_D1:  return "D1";
+      default:         return EnumToString(m_tradingTF);
+     }
+  }
+
+string JsonEscape(const string value)
+  {
+   string escaped = "";
+   for(int i = 0; i < StringLen(value); i++)
+     {
+      ushort character = StringGetCharacter(value, i);
+      if(character == 34)
+         escaped += "\\\"";
+      else if(character == 92)
+         escaped += "\\\\";
+      else if(character == 10)
+         escaped += "\\n";
+      else if(character == 13)
+         escaped += "\\r";
+      else if(character == 9)
+         escaped += "\\t";
+      else if(character >= 32)
+         escaped += ShortToString(character);
+     }
+   return escaped;
+  }
+
+string BridgePositionText()
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      if(!m_position.SelectByIndex(i) || m_position.Symbol() != _Symbol ||
+         m_position.Magic() != InpMagicNumber)
+         continue;
+      string side = (m_position.PositionType() == POSITION_TYPE_BUY) ? "BUY " : "SELL ";
+      return side + DoubleToString(m_position.Volume(), VolumeDigits(m_symbol.LotsStep()));
+     }
+   return "NONE";
+  }
+
+string BuildBridgeStatusPayload()
+  {
+   string state = EnumToString(m_currentState);
+   if(StringFind(state, "STATE_") == 0)
+      state = StringSubstr(state, 6);
+
+   string reversal = (m_pendingReverse > 0) ? "BUY" :
+                     ((m_pendingReverse < 0) ? "SELL" : "NONE");
+   string riskMode = (InpLotMode == LOT_MODE_RISK) ? "Risk" : "Fixed";
+   bool tradingAllowed = CheckTradingAllowed() && !IsRiskLimitExceeded();
+
+   string payload =
+      "{\"schemaVersion\":1" +
+      ",\"eaName\":\"" + JsonEscape(InpEAName) + "\"" +
+      ",\"symbol\":\"" + JsonEscape(_Symbol) + "\"" +
+      ",\"timeframe\":\"" + BridgeTimeframeLabel() + "\"" +
+      ",\"state\":\"" + JsonEscape(state) + "\"" +
+      ",\"position\":\"" + JsonEscape(BridgePositionText()) + "\"" +
+      ",\"reversal\":\"" + reversal + "\"" +
+      ",\"currency\":\"" + JsonEscape(m_account.Currency()) + "\"" +
+      ",\"equity\":" + DoubleToString(m_account.Equity(), 2) +
+      ",\"dailyPL\":" + DoubleToString(m_account.Equity() - m_startingDailyEquity, 2) +
+      ",\"spread\":" + DoubleToString(m_symbol.Spread(), 1) +
+      ",\"protectionPoints\":" + DoubleToString(CalculateValidStopDistance(), 1) +
+      ",\"tradingAllowed\":" + (tradingAllowed ? "true" : "false") +
+      ",\"parameters\":{" +
+      "\"riskMode\":\"" + riskMode + "\"" +
+      ",\"fixedLot\":" + DoubleToString(InpFixedLotSize, 8) +
+      ",\"buyEnabled\":" + (InpEnableBuy ? "true" : "false") +
+      ",\"sellEnabled\":" + (InpEnableSell ? "true" : "false") +
+      ",\"reversalEnabled\":" + (InpEnableReversalSystem ? "true" : "false") +
+      ",\"breakEven\":" + (InpUseBreakEven ? "true" : "false") +
+      ",\"takeProfit\":" + (InpUseTakeProfit ? "true" : "false") +
+      "}}";
+   return payload;
+  }
+
+void PublishBridgeStatus()
+  {
+   string payload = BuildBridgeStatusPayload();
+   char requestData[];
+   int dataLength = StringToCharArray(payload, requestData, 0, WHOLE_ARRAY, CP_UTF8);
+   if(dataLength <= 1)
+      return;
+   ArrayResize(requestData, dataLength - 1);
+
+   char responseData[];
+   string responseHeaders;
+   string headers = "Content-Type: application/json\r\nAuthorization: Bearer " +
+                    InpBridgeToken + "\r\n";
+   ResetLastError();
+   int statusCode = WebRequest("POST", InpBridgeURL, headers, 3000,
+                               requestData, responseData, responseHeaders);
+   int errorCode = GetLastError();
+   if(statusCode >= 200 && statusCode < 300)
+     {
+      m_lastBridgeErrorCode = 0;
+      return;
+     }
+
+   if(statusCode < 0)
+      statusCode = -errorCode;
+   datetime now = TimeCurrent();
+   if(statusCode != m_lastBridgeErrorCode || now - m_lastBridgeLogTime >= 60)
+     {
+      Print("[BRIDGE] Telemetry publish failed. Code: ", statusCode,
+            ". Check the URL, token, network, and MT5 WebRequest allowlist.");
+      m_lastBridgeErrorCode = statusCode;
+      m_lastBridgeLogTime = now;
+     }
   }
 
 void ReleaseIndicators()

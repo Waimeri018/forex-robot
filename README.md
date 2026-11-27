@@ -1,4 +1,4 @@
-# Profit Pilot V16
+# Profit Pilot V16 + MT5 Telemetry Dashboard
 
 `ProfitPilotV16.mq5` is an MT5 Expert Advisor using closed-bar EMA/RSI/ATR signals, optional higher-timeframe confirmation, position sizing, and risk filters.
 
@@ -25,24 +25,47 @@ Compile in MetaEditor, run MT5 Strategy Tester checks for both netting and hedgi
 
 ## Lovable dashboard
 
-The repository also contains a Lovable-compatible React/Vite dashboard.
+The repository also contains a Lovable-compatible React/Vite dashboard and an authenticated, read-only telemetry bridge. The browser never receives the MT5 ingest token. Dashboard status requires a server-side password login and a short-lived bearer session held only in page memory; refresh requires signing in again. There are no trading-control endpoints.
 
 ```bash
 npm install
-npm run dev
+npm test
 ```
 
-Production build:
+### Run the bridge and dashboard locally
+
+1. Copy `.env.example` to `.env`.
+2. Set `MT5_INGEST_TOKEN` and `SESSION_SECRET` to different random values of at least 32 characters (for example, generate each with `openssl rand -hex 32`). Set a private `DASHBOARD_PASSWORD` of at least 12 characters.
+3. Keep the local value `ALLOWED_ORIGIN=http://localhost:5173`.
+4. In one terminal run `npm run bridge`; in another run `npm run dev`.
+5. In the EA inputs set `InpBridgeURL` to `http://127.0.0.1:8787/api/mt5/status` and `InpBridgeToken` to the same value as `MT5_INGEST_TOKEN`.
+6. In MetaTrader, add `http://127.0.0.1:8787` to **Tools → Options → Expert Advisors → Allow WebRequest for listed URL**. Open the dashboard at `http://localhost:5173` and sign in with `DASHBOARD_PASSWORD`.
+
+The loopback URL works only when MT5 and the bridge run on the same machine. For a terminal on another computer or Lovable-hosted dashboard, deploy the bridge at a public HTTPS origin and use that URL instead.
+
+The local sample binds only to loopback, and the EA permits plain HTTP only for its loopback development URL. For a live terminal or hosted dashboard, deploy the bridge behind HTTPS and configure:
+
+- `MT5_INGEST_TOKEN`: private random shared secret; enter the same value in the EA inputs.
+- `DASHBOARD_PASSWORD`: private dashboard login password.
+- `SESSION_SECRET`: a different private random secret, at least 32 characters.
+- `ALLOWED_ORIGIN`: exact dashboard origin(s), comma-separated if needed (scheme + host, no path), e.g. the Lovable preview and published domains.
+- `HOST=0.0.0.0` if required by the hosting platform; local default is `127.0.0.1`.
+- Serve the bridge over HTTPS in production; the bridge does not terminate TLS itself.
+- `STATUS_STALE_MS=20000` (or another suitable stale threshold).
+
+On Lovable, set the build variable `VITE_BRIDGE_API_URL` to `https://your-bridge-host.example/api`, then rebuild/redeploy the frontend. Set the MT5 EA URL to `https://your-bridge-host.example/api/mt5/status`, allow the bridge origin in MetaTrader WebRequest settings, and use the exact same ingest token on both sides. Do not put the ingest token or dashboard password in Lovable frontend variables, source files, screenshots, or shared `.set` files. Use environment-variable secret storage at the bridge host.
+
+The bridge keeps the latest snapshot and recent state changes in memory; run one bridge instance for a dashboard/terminal pair. MT5 sends a status-only snapshot every five seconds. The browser polls the authenticated status endpoint every five seconds and clearly marks telemetry stale after the configured threshold. No MT5 login, broker password, or order command is sent to or accepted by the bridge.
+
+Run the frontend production build with:
 
 ```bash
 npm run build
 ```
 
-To connect this repository in Lovable:
+To connect or sync the repository in Lovable:
 
 1. Open Lovable and choose **New project** -> **Import from GitHub**.
 2. Select `Waimeri018/forex-robot`.
 3. Lovable will use the root `package.json` and deploy the Vite app.
 4. Push changes to the `main` branch to update the GitHub source; Lovable should show the revision and rebuild according to that project's GitHub sync settings.
-
-The dashboard polls `/ea-status.json` every five seconds. The default file is a clearly labeled preview and contains no simulated financial account or trade. MT5 status integration requires a secure bridge or an authorized backend endpoint that writes `public/ea-status.json` or provides the equivalent JSON API. It must not expose broker credentials or write trade commands from the browser.
